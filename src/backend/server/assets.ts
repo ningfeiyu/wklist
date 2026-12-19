@@ -318,6 +318,37 @@ export async function getIndexHtmlWithCdn(
   return ensureManifestCredentials(localHtml)
 }
 
+/**
+ * 无本地 index.html 时直接取 CDN 的 index.html（本地补丁 2026-12-19）。
+ *
+ * 场景：Worker 部署未绑 ASSETS 静态层、入口也未注入 spaFallbackHtml，
+ * 但配置了 ASSET_URLS —— 此前 SPA 兜底直接 404，管理界面打不开，
+ * 只有 API/WebDAV 可用。CDN 的 index.html 与其哈希资产同源，注入 cdn
+ * 后浏览器直连 CDN 加载资源即可。取不到（CDN 禁 .html / 不可达）返回
+ * 空串，调用方保持原 404 行为，不掩盖真实错误。
+ */
+export async function getCdnIndexHtml(env: any): Promise<string> {
+  const cdn = await resolveCdnUrl(env)
+  if (!cdn || !/^https?:\/\//i.test(cdn)) return ""
+  resolvedCdnCache.set(rawAssetUrls(env), cdn)
+  const hit = cdnHtmlCache.get(cdn)
+  if (hit && Date.now() - hit.ts < CDN_HTML_TTL_MS) return hit.html
+  try {
+    const res = await fetch(`${cdn}/index.html`, {
+      headers: { accept: "text/html" },
+      signal: AbortSignal.timeout(4000),
+    })
+    if (!res.ok) return ""
+    const html = await res.text()
+    if (!/<html/i.test(html)) return ""
+    const out = ensureManifestCredentials(injectCdnIntoHtml(html, cdn))
+    cdnHtmlCache.set(cdn, { html: out, ts: Date.now() })
+    return out
+  } catch {
+    return ""
+  }
+}
+
 for (const folder of CDN_REDIRECT_FOLDERS) {
   assetsRouter.get(`/${folder}/*`, async (c, next) => {
     const location = await cdnAssetRedirect(

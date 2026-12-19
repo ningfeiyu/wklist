@@ -311,6 +311,10 @@ fsRouter.post("/list", async (c) => {
     return c.json({ code: 401, message: "Unauthorized", data: null }, 401)
   }
   const requestContext = getStorageRequestContext(c)
+  // refresh=true：绕过 D1 目录缓存现查（本地补丁）
+  if (body.refresh && requestContext) {
+    ;(requestContext as any).bypassDirCache = true
+  }
   const reqPath = getActualPath(user, body.path || "/")
   const page = parseInt(body.page, 10) || 1
   const perPage = parseInt(body.per_page, 10) || 0

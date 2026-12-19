@@ -267,6 +267,32 @@ test("集成[ASSETS 兜底]: SPA 路由 /login 同样注入 cdn", async () => {
   assert.match(html, /cdn: 'https:\/\/cdn-i2\.example\.com\/dist'/)
 })
 
+test("集成[无 ASSETS 无内联壳]: 配 ASSET_URLS 时下发 CDN 的 index.html（本地补丁）", async () => {
+  // f9 原型部署形态：未绑 ASSETS、入口未注入 spaFallbackHtml，
+  // 此前根路径直接 404、管理界面打不开。注意本用例必须排在
+  // spaFallbackHtml 用例之前（模块级状态一旦注入不清除）。
+  const log: string[] = []
+  const env = { ASSET_URLS: "https://cdn-i5.example.com/dist" }
+  const res = await withFetch(
+    () => app.request("/", { headers }, env as any),
+    cdnImpl({ asset: true, log }),
+  )
+  assert.equal(res.status, 200)
+  assert.deepEqual(log, ["GET https://cdn-i5.example.com/dist/index.html"])
+  const html = await res.text()
+  assert.match(html, /index-CDN\.js/)
+  assert.match(html, /cdn: 'https:\/\/cdn-i5\.example\.com\/dist'/)
+})
+
+test("集成[无 ASSETS 无内联壳]: CDN 取不到 index.html 时保持 404", async () => {
+  const env = { ASSET_URLS: "https://cdn-i6.example.com/dist" }
+  const res = await withFetch(
+    () => app.request("/", { headers }, env as any),
+    cdnImpl({ html: null }),
+  )
+  assert.equal(res.status, 404)
+})
+
 test("集成[spaFallbackHtml 路径]: EdgeOne/ESA 无 ASSETS 绑定时注入 cdn", async () => {
   setSpaFallbackHtml(INDEX_HTML)
   const env = { ASSET_URLS: "https://cdn-i3.example.com/dist" }

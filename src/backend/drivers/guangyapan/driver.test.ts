@@ -576,3 +576,44 @@ test("driver.get: 新端点被网关下线(408)时回退旧端点拿到直链", 
     },
   )
 })
+
+test("driver.list: 超过 page_size 的目录分页拉全，不重复不丢失", async () => {
+  const driver = new GuangYaPanDriver({
+    client_id: "cid",
+    device_id: "0123456789abcdef0123456789abcdef",
+    access_token: "tok",
+    page_size: 2,
+  })
+  const all = [1, 2, 3, 4, 5].map((n) => ({
+    fileId: `id${n}`,
+    parentId: "",
+    fileName: `f${n}.mkv`,
+    fileSize: n,
+    resType: 1,
+    ctime: 1700000000,
+    utime: 1700000000,
+  }))
+  const pages: number[] = []
+  const orig = globalThis.fetch
+  globalThis.fetch = (async (url: any, init?: any) => {
+    const u = new URL(String(url))
+    assert.equal(u.pathname, "/userres/v1/file/get_file_list")
+    const body = JSON.parse(String(init?.body || "{}"))
+    pages.push(body.page)
+    const list = all.slice(body.page * 2, body.page * 2 + 2)
+    return new Response(
+      JSON.stringify({ code: 0, msg: "success", data: { total: 5, list } }),
+      { status: 200 },
+    )
+  }) as any
+  try {
+    const items = await driver.list("/", "/")
+    assert.deepEqual(
+      items.map((i) => i.name),
+      ["f1.mkv", "f2.mkv", "f3.mkv", "f4.mkv", "f5.mkv"],
+    )
+    assert.deepEqual(pages, [0, 1, 2])
+  } finally {
+    globalThis.fetch = orig
+  }
+})

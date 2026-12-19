@@ -249,7 +249,7 @@ export class GuangYaPanClient {
 
   private isCaptchaInvalid(out: any): boolean {
     const e = `${out?.error || ""} ${out?.error_description || ""}`
-    return e.includes("captcha_invalid") || e.includes("captcha_token expired")
+    return e.includes("captcha_invalid") || e.includes("captcha_token expired") || e.includes("No captcha")
   }
 
   /**
@@ -371,10 +371,10 @@ export class GuangYaPanClient {
     )
   }
 
-  async getFileList(parentId: string, pageSize: number, orderBy: number, sortType: number): Promise<GypListResp> {
+  async getFileList(parentId: string, pageSize: number, orderBy: number, sortType: number, page = 0): Promise<GypListResp> {
     return this.postAPI<GypListResp>("/userres/v1/file/get_file_list", {
       parentId,
-      page: 0,
+      page,
       pageSize,
       orderBy,
       sortType,

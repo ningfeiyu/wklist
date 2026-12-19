@@ -7,7 +7,7 @@
 // 用户填入的值会成为该 Worker 的 Secret，后续更新不会被覆盖。
 // =============================================================================
 {
-  "name": "openlist-tsworkers",
+  "name": "wklist",
   "main": "src/backend/worker.ts",
 
   // iconv-lite 只有 FTP 驱动在用，而 Workers 没有 TCP socket、FTP 驱动不可用。
@@ -19,14 +19,10 @@
   },
   "compatibility_date": "2026-08-04",
   "compatibility_flags": ["nodejs_compat"],
-  "workers_dev": false,
+  "workers_dev": true,
   "preview_urls": false,
   "keep_vars": true,
-  "assets": {
-    "directory": "./dist",
-    "binding": "ASSETS",
-    "run_worker_first": ["/", "/index.html"]
-  },
+  
 
   // ===========================================================================
   // 普通环境变量（非敏感）
@@ -50,14 +46,19 @@
     //   do         - Cloudflare Durable Objects（需下方 durable_objects）
     //   mysql      - 外部 MySQL（需 MYSQL_URLS 或 MYSQL_HOST 等，仅 Node 运行时）
     // 说明：mysql 仅在配置了连接信息时才参与 auto 探测，避免无谓的 TCP 建连。
-    "DB_DRIVER": "auto",
+    // 本地补丁 2026-12-19：钉死 kv。auto 会优先探测名为 DB 的 D1 绑定，
+    // 目录缓存 D1 绑定名为 DIR_CACHE 不参与探测，但显式钉死防误切主库。
+    "DB_DRIVER": "kv",
 
     // 敏感字段落盘算法（默认 none：不加密；与 DB_DRIVER/DB_FORMAT 正交）：
     //   none（默认）              - 不加密，敏感字段明文落盘
     //   aes-256-gcm              - HKDF 派生 AES-256-GCM 密钥（enc:v2:，推荐）
     //   aes-256-cbc-hmac         - AES-256-CBC + HMAC-SHA256（enc:v3:）
     //   chacha20-poly1305        - ChaCha20-Poly1305（enc:v4:，RFC 8439，纯 JS）
-    "DB_CIPHER": "none",
+    "DB_CIPHER": "aes-256-gcm",
+    // 本地补丁 2026-12-19：钉死已实测的 4.2.10（与本地 dist 同版）。
+    // 原 $version 在无 ASSETS/无内联壳时解析不到版本戳、落到 latest 漂移。
+    "ASSET_URLS": "https://cdn.jsdelivr.net/npm/@openlist-frontend/openlist-frontend@4.2.10/dist",
 
     // ── 安全鉴权（推荐以 Secret 类型配置，见 .dev.vars.example）──────────
     //
@@ -118,7 +119,19 @@
   // ===========================================================================
   //
   // ▶ 方案 A：KV（默认启用，免费额度大、最通用）
-  //  "kv_namespaces": [{ "binding": "KV" }],
+  "kv_namespaces": [
+    { "binding": "KV" } // 不写 id：一键部署/wrangler deploy 时自动预配；已有 namespace 可填 "id"
+  ],
+  // 本地补丁 2026-12-19：D1 目录清单缓存（绑定名 DIR_CACHE，非 DB，
+  // 不参与主库 auto 探测）。表 dir_cache 由外部同步脚本维护。
+  "d1_databases": [
+    {
+      "binding": "DIR_CACHE",
+      "database_name": "openlist-dir-cache"
+      // 不写 database_id：一键部署时自动预配，dir_cache 表首次写入时自动建；
+      // 已有 D1 可填 "database_id"
+    }
+  ],
   //
   // ▶ 方案 B：D1（关系型，可与 Go 后端共享库）
   // "d1_databases": [

@@ -151,6 +151,69 @@ export class GuangYaPanDriver implements StorageDriver {
     return parent === "/" ? `/${name}` : `${parent}/${name}`
   }
 
+  /**
+   * 分页拉取一个目录的全部条目。
+   * get_file_list 按 page/pageSize 分页（page 从 0 起，与 k2 gyapi 一致）；
+   * 只取第一页会让超过 page_size 的目录丢条目、重复条目。
+   * 若接口忽略 page 返回重复页，seen 去重后无新增即停，避免死循环。
+   */
+  private async fetchAllItems(parentId: string): Promise<GypFileItem[]> {
+    const result: GypFileItem[] = []
+    const seen = new Set<string>()
+    for (let page = 0; page < 10000; page++) {
+      const resp = await this.client.getFileList(
+        parentId,
+        this.addition.page_size,
+        this.addition.order_by,
+        this.addition.sort_type,
+        page,
+      )
+      const list = resp.data?.list || []
+      let added = 0
+      for (const f of list) {
+        if (seen.has(f.fileId)) continue
+        seen.add(f.fileId)
+        result.push(f)
+        added++
+      }
+      if (list.length < this.addition.page_size) break
+      if (resp.data?.total > 0 && result.length >= resp.data.total) break
+      if (added === 0) break
+    }
+    return result
+  }
+
+  /** 在父目录中分页查找条目，找到即停，不必拉完整目录（播放 get 用） */
+  private async findItem(
+    parentId: string,
+    name: string,
+    folderOnly: boolean,
+  ): Promise<GypFileItem | undefined> {
+    const seen = new Set<string>()
+    for (let page = 0; page < 10000; page++) {
+      const resp = await this.client.getFileList(
+        parentId,
+        this.addition.page_size,
+        this.addition.order_by,
+        this.addition.sort_type,
+        page,
+      )
+      const list = resp.data?.list || []
+      let added = 0
+      for (const f of list) {
+        if (!seen.has(f.fileId)) {
+          seen.add(f.fileId)
+          added++
+        }
+        if (f.fileName === name && (!folderOnly || f.resType === 2)) return f
+      }
+      if (list.length < this.addition.page_size) break
+      if (resp.data?.total > 0 && seen.size >= resp.data.total) break
+      if (added === 0) break
+    }
+    return undefined
+  }
+
   private async resolveId(path: string): Promise<string> {
     const clean = this.cleanPath(path)
     if (clean === "/") return "" // 光亚盘根目录 ID 为空串
@@ -161,15 +224,7 @@ export class GuangYaPanDriver implements StorageDriver {
     let curId = ""
     let curPath = "/"
     for (const seg of segs) {
-      const resp = await this.client.getFileList(
-        curId,
-        this.addition.page_size,
-        this.addition.order_by,
-        this.addition.sort_type,
-      )
-      const found = resp.data?.list?.find(
-        (i) => i.fileName === seg && i.resType === 2,
-      )
+      const found = await this.findItem(curId, seg, true)
       if (!found) throw new Error(`folder not found: ${seg}`)
       curId = found.fileId
       curPath = this.joinPath(curPath, seg)
@@ -188,13 +243,7 @@ export class GuangYaPanDriver implements StorageDriver {
     const parentPath = clean.split("/").slice(0, -1).join("/") || "/"
     const name = clean.split("/").pop() || ""
     const parentId = await this.resolveId(parentPath)
-    const resp = await this.client.getFileList(
-      parentId,
-      this.addition.page_size,
-      this.addition.order_by,
-      this.addition.sort_type,
-    )
-    const found = resp.data?.list?.find((i) => i.fileName === name)
+    const found = await this.findItem(parentId, name, false)
     if (!found) throw new Error(`item not found: ${name}`)
     this.idCache.set(clean, found.fileId)
     return found.fileId
@@ -203,24 +252,12 @@ export class GuangYaPanDriver implements StorageDriver {
   async list(virtualPath: string, physicalPath: string): Promise<FileItem[]> {
     const id = await this.resolveId(physicalPath)
     const clean = this.cleanPath(physicalPath)
+    const items = await this.fetchAllItems(id)
     const result: FileItem[] = []
-
-    for (let page = 0; page < 10000; page++) {
-      const resp = await this.client.getFileList(
-        id,
-        this.addition.page_size,
-        this.addition.order_by,
-        this.addition.sort_type,
-      )
-      const list = resp.data?.list || []
-      for (const f of list) {
-        this.idCache.set(this.joinPath(clean, f.fileName), f.fileId)
-        result.push(gypFileToItem(f))
-      }
-      if (list.length < this.addition.page_size) break
-      if (resp.data?.total > 0 && result.length >= resp.data.total) break
+    for (const f of items) {
+      this.idCache.set(this.joinPath(clean, f.fileName), f.fileId)
+      result.push(gypFileToItem(f))
     }
-
     return sortFileItems(result, "name", "asc")
   }
 
@@ -240,13 +277,7 @@ export class GuangYaPanDriver implements StorageDriver {
 
     const parentPath = clean.split("/").slice(0, -1).join("/") || "/"
     const parentId = await this.resolveId(parentPath)
-    const resp = await this.client.getFileList(
-      parentId,
-      this.addition.page_size,
-      this.addition.order_by,
-      this.addition.sort_type,
-    )
-    const found = resp.data?.list?.find((i) => i.fileName === name)
+    const found = await this.findItem(parentId, name, false)
     if (!found) throw new Error("file not found")
 
     const isDir = found.resType === 2

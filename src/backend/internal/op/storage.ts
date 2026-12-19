@@ -1,4 +1,12 @@
 import { resolvePath, getDb, getSettings, saveDb } from "../model/db"
+import {
+  getCachedDir,
+  putCachedDir,
+  invalidateCachedDir,
+  invalidateCachedSubtree,
+  dirCacheNamespace,
+  parentCachePath,
+} from "./dir-cache"
 import { isSafeUrl } from "../../pkg/http"
 import { encodeDownloadPath } from "../../pkg/path"
 import { canUseProxyEndpoint, normalizeExtList } from "../driver/proxy"
@@ -143,6 +151,7 @@ function setDriverCache(key: string, driver: StorageDriver): void {
 export interface StorageRequestContext {
   waitUntil?: (promise: Promise<unknown>) => void
   env?: any // ESA/Cloudflare env，用于请求级缓存复用
+  bypassDirCache?: boolean // /api/fs/list refresh=true 时绕过 D1 目录缓存现查
 }
 
 export interface GetDriverOptions {
@@ -173,6 +182,21 @@ function parseAddition(storageConfig?: any): any {
   return typeof additionStr === "string"
     ? JSON.parse(additionStr || "{}")
     : additionStr
+}
+
+/** 写操作成功后失效相关目录缓存（best effort，内部已吞错） */
+async function invalidateAfterWrite(
+  env: any,
+  storage: any,
+  dirs: string[],
+  subtrees: string[] = [],
+): Promise<void> {
+  if (!env?.DIR_CACHE) return
+  const ns = dirCacheNamespace(storage)
+  await Promise.all([
+    ...dirs.map((d) => invalidateCachedDir(env, d, ns)),
+    ...subtrees.map((d) => invalidateCachedSubtree(env, d, ns)),
+  ])
 }
 
 async function createDriver(
@@ -1470,11 +1494,35 @@ async function listItemsResolved(
 
   if (resolved.storage) {
     driverName = resolved.storage.driver
-    try {
+    // D1 目录缓存（本地补丁）：命中直接返回，免现查上游 API；
+    // 未命中现查后写回自填充。refresh 请求可绕过。
+    const cacheNs = dirCacheNamespace(resolved.storage)
+    let cacheHit = false
+    if (!requestContext?.bypassDirCache) {
+      const cached = await getCachedDir(
+        requestContext?.env,
+        virtualPath,
+        cacheNs,
+      )
+      if (cached) {
+        // 不直接 return：下面还要合并虚拟挂载点子存储
+        items = cached as FileItem[]
+        cacheHit = true
+      }
+    }
+    if (!cacheHit) try {
       const driver = await getDriver(driverName, resolved.storage)
       // Get raw items from driver
       try {
         items = await driver.list(virtualPath, resolved.physical!)
+        const writeBack = putCachedDir(
+          requestContext?.env,
+          virtualPath,
+          items as any,
+          cacheNs,
+        )
+        if (requestContext?.waitUntil) requestContext.waitUntil(writeBack)
+        else await writeBack
       } finally {
         await flushPendingDriverState(
           driverName,
@@ -1687,6 +1735,9 @@ export async function makeDirectory(
       requestContext,
     )
   }
+  await invalidateAfterWrite(requestContext?.env, resolved.storage, [
+    parentCachePath(virtualPath),
+  ])
 }
 
 export async function renameItem(
@@ -1709,6 +1760,12 @@ export async function renameItem(
       requestContext,
     )
   }
+  await invalidateAfterWrite(
+    requestContext?.env,
+    resolved.storage,
+    [parentCachePath(virtualPath)],
+    [virtualPath],
+  )
 }
 
 export async function removeItems(
@@ -1733,6 +1790,12 @@ export async function removeItems(
         requestContext,
       )
     }
+    await invalidateAfterWrite(
+      requestContext?.env,
+      resolved.storage,
+      [dir],
+      [itemVirtual],
+    )
   }
 }
 
@@ -1771,6 +1834,18 @@ export async function moveItems(
         requestContext,
       )
     }
+    await invalidateAfterWrite(
+      requestContext?.env,
+      srcResolved.storage,
+      [srcDir],
+      [srcVirtual],
+    )
+    await invalidateAfterWrite(
+      requestContext?.env,
+      dstResolved.storage,
+      [dstDir],
+      [dstVirtual],
+    )
   }
 }
 
@@ -1809,6 +1884,12 @@ export async function copyItems(
         requestContext,
       )
     }
+    await invalidateAfterWrite(
+      requestContext?.env,
+      dstResolved.storage,
+      [dstDir],
+      [dstVirtual],
+    )
   }
 }
 
@@ -1833,6 +1914,9 @@ export async function putItem(
       requestContext,
     )
   }
+  await invalidateAfterWrite(requestContext?.env, resolved.storage, [
+    parentCachePath(virtualPath),
+  ])
 }
 
 /**

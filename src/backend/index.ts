@@ -3,6 +3,7 @@ import { setupRouter } from "./server/router"
 import { rawRouter } from "./server/raw"
 import {
   assetsRouter,
+  getCdnIndexHtml,
   getIndexHtmlWithCdn,
   isCdnConfigured,
   cdnAssetRedirect,
@@ -289,6 +290,20 @@ app.all("*", async (c) => {
       // HTML 入口必须 no-cache，否则新版本部署后旧 HTML 仍引用旧 hash 的 JS/CSS
       "Cache-Control": "no-cache, must-revalidate",
     })
+  }
+  // 无 ASSETS、无内联壳但配了 ASSET_URLS（本地补丁 2026-12-19）：
+  // 直接下发 CDN 的 index.html，管理界面可用；CDN 取不到才 404。
+  if (
+    isCdnConfigured(env) &&
+    (c.req.method === "GET" || c.req.method === "HEAD")
+  ) {
+    const html = await getCdnIndexHtml(env).catch(() => "")
+    if (html) {
+      return c.body(html, 200, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-cache, must-revalidate",
+      })
+    }
   }
   return c.text("404 Not Found", 404)
 })
