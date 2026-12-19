@@ -1,3 +1,8 @@
+# wklist 注：Deploy to Cloudflare 按钮会把本文件每个未注释条目都当作必填 Secret 提示，
+# 故只保留首次部署真正需要的两项；其余可选变量注释保留，需要时取消注释（本地开发）
+# 或在 Cloudflare 控制台 Variables and Secrets 里添加。尤其 ASSET_URLS 已在
+# wrangler.jsonc vars 钉死 CDN 地址，若在此以空值提示并存为 Secret，可能覆盖/冲突该 vars、前端根路径 404。
+
 # =============================================================================
 # OpenList-TSWorker · 需要配置的 Secret（模板）
 # =============================================================================
@@ -29,16 +34,16 @@ ADMIN_PASS=
 
 # CORS 允许来源白名单，逗号分隔，如 https://yourdomain.com,https://www.yourdomain.com
 # 留空表示仅允许同源请求。
-ALLOW_URLS=
+#ALLOW_URLS=
 
 # 传输种子元数据/请求体上限（字节），默认 10485760（10 MiB）。
 # 作用于 /seed/parse、/seed/convert、/seed/update、/seed/upload_parse。
-SEED_MAX_METADATA_SIZE=10485760
+#SEED_MAX_METADATA_SIZE=10485760
 
 # 额外允许作为种子 source 的主机白名单，逗号/空格/分号分隔，支持 *.example.com。
 # 同源 OpenList 的 /d/、/sd/、/@s/ 与 /api/p/ 链接始终允许；留空表示只允许同源链接。
 # 兼容旧变量名 ALLOW_SEED（新变量优先）。
-SEED_SOURCE_ALLOWED_HOSTS=
+#SEED_SOURCE_ALLOWED_HOSTS=
 
 # 说明：seed_single_direct_preview 不是环境变量，而是数据库中的站点设置项
 # （默认 false）。可在管理后台「设置 → 种子」中修改，单文件种子解析时生效。
@@ -76,25 +81,25 @@ SEED_SOURCE_ALLOWED_HOSTS=
 #   https://registry.npmmirror.com/@openlist-frontend/openlist-frontend/$version/files/dist
 #   https://cdn.jsdelivr.net/npm/@openlist-frontend/openlist-frontend@$version/dist
 #   https://unpkg.com/@openlist-frontend/openlist-frontend@$version/dist
-ASSET_URLS=
+#ASSET_URLS=
 
 # MySQL 连接串（DB_DRIVER=mysql 时必填），如 mysql://user:pass@host:3306/db
 # 也可改用 wrangler.jsonc 中注释的 MYSQL_HOST / MYSQL_PORT / MYSQL_USER / MYSQL_PASS / MYSQL_NAME 分项。
-MYSQL_URLS=
+#MYSQL_URLS=
 
 # EdgeOne Node 云函数专用：KV 代理地址（DB_DRIVER=kv 且运行在 EdgeOne Node 云函数时必填）。
 # EdgeOne 的 KV 绑定不会注入 Node 云函数，必须经同部署的 Edge Functions 代理访问，
 # 此处填写部署的 origin，如 https://your-project.edgeone.app
 # 留空时自动使用当前请求的 origin（同一部署自调用）；跨域或本地调试才需显式设置。
-EO_KV_URLS=
+#EO_KV_URLS=
 
 # Cloudflare KV REST API 凭据（DB_DRIVER=cfkv 时三项均必填）。
 # 账户 ID
-CF_ACCOUNT=
+#CF_ACCOUNT=
 # KV namespace ID
-CF_KV_UUID=
+#CF_KV_UUID=
 # 具有 KV 读写权限的 API Token
-CF_API_KEY=
+#CF_API_KEY=
 
 # ── 持久缓存 / 并发去重均已移除 ─────────────────────────────────────────────
 # 目录列表与下载直链每次都直接回源驱动，既不做跨请求缓存，也不合并并发相同
