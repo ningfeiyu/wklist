@@ -228,15 +228,24 @@ export async function clearLoginFailures(
   const ipKey = loginKey(c, username)
   const globalKey = globalLoginKey(username)
 
+  // 只删除确实存在失败记录的键。调用方在认证前都先跑 isLoginLocked，
+  // 它会把 KV 里的失败记录载入内存 Map；Map 里没有记录即 KV 里没有
+  // （或已被其他实例清掉）。无条件 delete 会让每个成功的 WebDAV 请求
+  // 白烧 2 次 KV delete——免费层 delete 只有 1000 次/天，客户端扫一次
+  // 片库（几百个 PROPFIND）就能烧光（2026-12-20 f9 实测超额）。
+  const presentKeys = [ipKey, globalKey].filter((key) =>
+    loginFailures.has(key),
+  )
   loginFailures.delete(ipKey)
   loginFailures.delete(globalKey)
+  if (presentKeys.length === 0) return
 
   // 从 KV 中删除
   try {
     const { getKvBinding } = await import("../internal/model/db")
     const kvInfo = await getKvBinding(env)
     if (kvInfo.mode !== "none" && kvInfo.binding) {
-      for (const key of [ipKey, globalKey]) {
+      for (const key of presentKeys) {
         const kvKey = `login_fail:${key}`
         if (typeof kvInfo.binding.delete === "function") {
           await kvInfo.binding.delete(kvKey)
