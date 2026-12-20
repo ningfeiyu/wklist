@@ -1044,6 +1044,11 @@ export const defaultDb = {
 }
 
 let memoryDb: any = null
+// saveDb 去重：本 isolate 上次成功落盘的明文 JSON（按 env 对象隔离）。
+// 内容没变就不再 backend.save——KV map 格式每次 save 都是整库一次 KV 写，
+// 免费层 1000 写/天经不起每请求回写（2026-12-20 实测）。
+const lastSavedJsonByEnv = new WeakMap<object, string>()
+let lastSavedJsonNoEnv: string | null = null
 let globalEnvCtx: any = null
 
 /**
@@ -2043,6 +2048,13 @@ function hasSealedValues(data: any): boolean {
  *        此时返回的对象写入算法是 `none`（seal 侧本就不会调用它）。
  * @returns null 表示「不需要加密/解密」或「需要但拿不到密钥」。后者由调用方告警。
  */
+export async function getFieldCipherForEnv(
+  env?: any,
+  opts?: { needDecrypt?: boolean },
+): Promise<FieldCipher | null> {
+  return resolveFieldCipher(env ?? globalEnvCtx, opts)
+}
+
 async function resolveFieldCipher(
   env: any,
   opts?: { needDecrypt?: boolean },
@@ -2333,11 +2345,22 @@ export const saveDb = async (
           "sensitive fields will be stored in PLAINTEXT. Set JWT_SECRET.",
       )
     }
+    const plainJson = JSON.stringify(data)
+    const lastSavedJson = activeEnv
+      ? lastSavedJsonByEnv.get(activeEnv)
+      : lastSavedJsonNoEnv
+    if (!options?.force && plainJson === lastSavedJson) {
+      dbTrusted = true
+      dbLastLoadError = null
+      return true
+    }
     const sealed = await sealDb(data, fieldCipher)
     console.log(
       `[DB] saveDb: sealed data size=${JSON.stringify(sealed).length} bytes`,
     )
     await backend.save(sealed, activeEnv)
+    if (activeEnv) lastSavedJsonByEnv.set(activeEnv, plainJson)
+    else lastSavedJsonNoEnv = plainJson
   } catch (err: any) {
     // 回滚内存与请求缓存：持久化没成功，就不能让本次修改在本实例内可见，
     // 否则会出现「报错但已生效」的不一致状态。

@@ -10,6 +10,8 @@ export interface GuangYaPanAddition {
   verification_id: string
   access_token: string
   refresh_token: string
+  /** 可选：access_token 过期时间戳（毫秒），仅用于主动提前刷新提示 */
+  token_expires_at?: number
   client_id: string
   device_id: string
   device_sign: string
@@ -73,6 +75,10 @@ export interface GypTokenResp {
 export interface GuangYaPanStateChanges {
   access_token?: string
   refresh_token?: string
+  /** 可选：access_token 过期时间戳（毫秒） */
+  token_expires_at?: number
+  /** 内部使用：单调递增代次，供回写层拒绝旧代次覆盖新代次 */
+  token_generation?: number
   captcha_token?: string
   verify_code?: string
   verification_id?: string

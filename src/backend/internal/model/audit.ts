@@ -48,8 +48,11 @@ export async function logAudit(
     auditLogs = auditLogs.slice(-MAX_MEMORY_LOGS)
   }
 
-  // 异步持久化到 KV（不阻塞主流程）
-  if (env) {
+  // 异步持久化到 KV（不阻塞主流程）。
+  // 默认关：审计中间件对每个 POST/PUT/DELETE 都记一条，落 KV 等于每请求
+  // 一次 KV 写，免费层写额度 1000/天会被目录同步/扫描打爆（2026-12-20
+  // 实测半天 50%）。内存+console 保留；确需持久化设 AUDIT_KV_PERSIST=1。
+  if (env && (env.AUDIT_KV_PERSIST === "1" || env.AUDIT_KV_PERSIST === "true")) {
     persistAuditLogToKV(log, env).catch((err) => {
       console.warn("[Audit] Failed to persist log to KV:", err)
     })

@@ -14,6 +14,7 @@ import {
 } from "./types"
 import {
   GuangYaPanClient,
+  GuangYaPanClientOptions,
   normalizeDeviceID,
   normalizePhoneE164,
   randomDeviceID,
@@ -77,9 +78,10 @@ export class GuangYaPanDriver implements StorageDriver {
   constructor(
     addition: any,
     onStateChanged?: (changes: GuangYaPanStateChanges) => Promise<void>,
+    options?: GuangYaPanClientOptions,
   ) {
     this.addition = normalizeGuangYaPanAddition(addition)
-    this.client = new GuangYaPanClient(this.addition)
+    this.client = new GuangYaPanClient(this.addition, options)
     this.client.onStateChanged = onStateChanged
     this.onStateChanged = onStateChanged
   }
@@ -87,22 +89,53 @@ export class GuangYaPanDriver implements StorageDriver {
   // 回写短信发送后暂存的 verification_id 等一次性字段
   private onStateChanged?: (changes: GuangYaPanStateChanges) => Promise<void>
 
+  private syncAdditionFromClient(): void {
+    this.addition.access_token = this.client.getAccessToken()
+    this.addition.refresh_token = this.client.getRefreshToken()
+  }
+
   async init(): Promise<void> {
     if (!this.addition.client_id) throw new Error("client_id is required")
 
-    // 认证优先级与 Go 版一致：access_token -> refresh_token -> 短信登录
-    if (this.addition.access_token) {
-      try {
+    // 显式短信登录流程不受既有 token 链状态阻塞，允许用户通过短信重新建链
+    const explicitSmsLogin = Boolean(
+      this.addition.phone_number &&
+        (this.addition.verify_code || this.addition.send_code),
+    )
+
+    if (!explicitSmsLogin) {
+      // 启动时先从强一致存储（D1）拉取权威 token，绕开 KV 最终一致的旧快照
+      await this.client.syncTokenState()
+      this.syncAdditionFromClient()
+      if (this.client.isChainBroken()) {
+        throw this.client.getBrokenError()
+      }
+
+      // 认证优先级与 Go 版一致：access_token -> refresh_token -> 短信登录
+      if (this.client.hasToken) {
+        const currentAccessToken = this.client.getAccessToken()
+        try {
+          await this.client.validateToken()
+          return
+        } catch (err: any) {
+          const msg = String(err?.message || err || "")
+          const isAuthErr =
+            /\b(401|403)\b/.test(msg) ||
+            /unauthorized|invalid_token|token expired/i.test(msg)
+          // 仅鉴权失败才尝试刷新；上游 5xx/网络抖动不盲目轮换单链 refresh_token
+          if (!isAuthErr || !this.client.hasRefreshToken) throw err
+          await this.client.refresh(currentAccessToken)
+          this.syncAdditionFromClient()
+          await this.client.validateToken()
+          return
+        }
+      }
+      if (this.client.hasRefreshToken) {
+        await this.client.refresh("")
+        this.syncAdditionFromClient()
         await this.client.validateToken()
         return
-      } catch {
-        this.addition.access_token = ""
       }
-    }
-    if (this.addition.refresh_token) {
-      await this.client.refresh()
-      await this.client.validateToken()
-      return
     }
 
     // 两阶段短信登录：

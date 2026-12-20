@@ -24,6 +24,18 @@ Infuse 播放」场景优化：目录走 D1 缓存秒开，播放 302 跳直链�
    失效。TTL 默认 7 天（env `DIR_CACHE_TTL_SEC`）。
 3. **前端 CDN 壳**：无静态资源绑定时根路径也能下发 CDN 的
    `index.html`，管理界面可用；不需要前端也不影响 WebDAV/API。
+4. **光鸭 token 刷新单飞锁**：refresh_token 是单链轮换，Workers
+   多实例并发刷新会互踢断链。本 fork 用同账号 D1（`DIR_CACHE`
+   绑定）做权威 token 副本 + 租约锁，全局只有一个实例真正刷新，
+   其余等新 token 复用；旧 token 回写被代次守卫拒绝。需要 D1
+   绑定才有跨实例锁（一键部署自动预配）；无 D1 时回退内存锁，
+   只防同实例。token 状态表首次使用自动建。
+5. **KV 写去重**：审计日志默认不落 KV（`AUDIT_KV_PERSIST=1`
+   才落），主库/ token 回写内容没变不写。目录同步不再每层
+   烧一次 KV 写，免费层 1000 写/天够用。
+6. **WebDAV 直跳直链**：`webdav_policy=302_redirect` 时 GET/HEAD
+   一次 302 到网盘 CDN 绝对地址，不经 `/api/d` 中间跳，兼容
+   Filmly 等跟不了相对/二次跳转的本地代理播放器。
 
 注意：光鸭非会员账号下载接口会被拒（code 254），播放需要会员账号。
 

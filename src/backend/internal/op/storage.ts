@@ -1,4 +1,11 @@
-import { resolvePath, getDb, getSettings, saveDb } from "../model/db"
+import {
+  resolvePath,
+  getDb,
+  getEnvCtx,
+  getFieldCipherForEnv,
+  getSettings,
+  saveDb,
+} from "../model/db"
 import {
   getCachedDir,
   putCachedDir,
@@ -7,9 +14,14 @@ import {
   dirCacheNamespace,
   parentCachePath,
 } from "./dir-cache"
-import { isSafeUrl } from "../../pkg/http"
+import { getTrustedHosts, isSafeUrl } from "../../pkg/http"
 import { encodeDownloadPath } from "../../pkg/path"
-import { canUseProxyEndpoint, normalizeExtList } from "../driver/proxy"
+import {
+  canUseProxyEndpoint,
+  normalizeDriverName,
+  normalizeExtList,
+  resolveProxyDecision,
+} from "../driver/proxy"
 import { FileItem, StorageDriver, calcFileType } from "../driver/base"
 import { Onedrive } from "../../drivers/onedrive/driver"
 import { OnedriveAPP } from "../../drivers/onedrive_app/driver"
@@ -93,6 +105,11 @@ import { EmbyDriver } from "../../drivers/emby/driver"
 import { BunnyStorageDriver } from "../../drivers/bunny_storage/driver"
 import { CFImgBedDriver } from "../../drivers/cloudflare_imgbed/driver"
 import { GuangYaPanDriver } from "../../drivers/guangyapan/driver"
+import {
+  D1TokenStore,
+  MemoryTokenStore,
+  type TokenStore,
+} from "../../drivers/guangyapan/token-store"
 import { AutoIndexDriver } from "../../drivers/autoindex/driver"
 import { ProtonDriveDriver } from "../../drivers/proton_drive/driver"
 
@@ -135,6 +152,10 @@ const driverCache = new Map<string, StorageDriver>()
 const driverInitCache = new Map<string, Promise<StorageDriver>>()
 const cookiePersistenceCache = new Map<string, Promise<void>>()
 const deferredTokenPersistence = new WeakSet<object>()
+// 光鸭未绑定 DIR_CACHE 时的进程内单飞回退存储，确保同 isolate 并发不重复刷新
+const gypFallbackTokenStore = new MemoryTokenStore()
+// 记录每个命名空间已尝试回写 KV 的最高代次，拒绝旧代次覆盖新代次
+const gypLastKvGeneration = new Map<string, number>()
 
 // M-8：驱动实例缓存容量上限。storage.modified 变化会产生新 key，旧条目若不清理，
 // 长生命周期 isolate 中会无限累积。超出上限时按插入顺序淘汰最旧条目。
@@ -1283,37 +1304,92 @@ async function createDriver(
     await driver.init?.()
   } else if (normDriver === "guangyapan" || normDriver === "guangya") {
     const addition = parseAddition(storageConfig)
-    driver = new GuangYaPanDriver(addition, async (changes) => {
-      try {
-        const db = await getDb()
-        const st = (db.storages || []).find(
-          (s: any) => s.id === storageConfig?.id,
-        )
-        if (!st) return
-        const stAddition =
-          typeof st.addition === "string"
-            ? JSON.parse(st.addition || "{}")
-            : st.addition || {}
-        // 合并需要持久化的字段（access_token/refresh_token/verification_id/
-        // captcha_token/send_code 等），空串用于显式清除一次性字段
-        Object.assign(stAddition, changes)
-        st.addition = JSON.stringify(stAddition)
-        // 把驱动回写同步给 in-flight 的 updatedStorage：/admin/storage/update 会用
-        // updatedStorage 覆盖 db，若不同步，驱动刚写入的登录态（verification_id 等）
-        // 会被提交前的旧快照覆盖。这里以本次提交的 addition 为基底叠加驱动改动，
-        // 既保留登录态，也不会把用户本次编辑的其它配置项回退成旧值。
-        if (deferredTokenPersistence.has(storageConfig)) {
-          storageConfig.addition = JSON.stringify({
-            ...parseAddition(storageConfig),
-            ...changes,
-          })
-          return
+    const env = getEnvCtx()
+    const tokenNamespace = dirCacheNamespace(storageConfig)
+    const hasD1 = Boolean(
+      env?.DIR_CACHE && typeof env.DIR_CACHE.prepare === "function",
+    )
+    const tokenStore: TokenStore = hasD1
+      ? new D1TokenStore(env.DIR_CACHE, {
+          getCipher: () => getFieldCipherForEnv(env, { needDecrypt: true }),
+        })
+      : gypFallbackTokenStore
+    const allowExternalSeed = deferredTokenPersistence.has(storageConfig)
+
+    driver = new GuangYaPanDriver(
+      addition,
+      async (changes) => {
+        try {
+          const { token_generation, ...additionChanges } = changes
+          const hasTokenUpdate = Boolean(
+            additionChanges.access_token !== undefined ||
+              additionChanges.refresh_token !== undefined,
+          )
+          // 代次守卫：拒绝旧代次 token 回写覆盖新代次。
+          // 有 D1 时以 D1 最新代次为准（兼容表重建后代次归零）；无 D1 时用进程内最高代次。
+          if (hasTokenUpdate && typeof token_generation === "number") {
+            if (hasD1) {
+              if (!deferredTokenPersistence.has(storageConfig)) {
+                const latest = await tokenStore.get(tokenNamespace)
+                if (latest && latest.generation > token_generation) {
+                  return
+                }
+              }
+            } else {
+              const localMax = gypLastKvGeneration.get(tokenNamespace)
+              if (localMax !== undefined && token_generation < localMax) {
+                return
+              }
+              gypLastKvGeneration.set(
+                tokenNamespace,
+                Math.max(localMax ?? -1, token_generation),
+              )
+            }
+          }
+
+          // 把驱动回写同步给 in-flight 的 updatedStorage：/admin/storage/update 会用
+          // updatedStorage 覆盖 db，若不同步，驱动刚写入的登录态（verification_id 等）
+          // 会被提交前的旧快照覆盖。这里以本次提交的 addition 为基底叠加驱动改动，
+          // 既保留登录态，也不会把用户本次编辑的其它配置项回退成旧值。
+          if (deferredTokenPersistence.has(storageConfig)) {
+            storageConfig.addition = JSON.stringify({
+              ...parseAddition(storageConfig),
+              ...additionChanges,
+            })
+            return
+          }
+
+          const db = await getDb()
+          const st = (db.storages || []).find(
+            (s: any) => s.id === storageConfig?.id,
+          )
+          if (!st) return
+          const stAddition =
+            typeof st.addition === "string"
+              ? JSON.parse(st.addition || "{}")
+              : st.addition || {}
+          // 合并需要持久化的字段（access_token/refresh_token/verification_id/
+          // captcha_token/send_code 等），空串用于显式清除一次性字段
+          // 没变化不写：驱动 init/刷新可能回写同值 token，每次 saveDb 都
+          // 是一次 KV 整库写。D1 已是 token 权威副本，KV addition 同值跳过
+          // 不影响断链自愈与 admin 注入采纳（注入走 deferred 路径）。
+          const changed = Object.entries(additionChanges).some(
+            ([k, v]) => stAddition[k] !== v,
+          )
+          if (!changed) return
+          Object.assign(stAddition, additionChanges)
+          st.addition = JSON.stringify(stAddition)
+          await saveDb(db)
+        } catch (e) {
+          console.warn("[GuangYaPan] failed to persist changes:", e)
         }
-        await saveDb(db)
-      } catch (e) {
-        console.warn("[GuangYaPan] failed to persist changes:", e)
-      }
-    })
+      },
+      {
+        tokenStore,
+        tokenNamespace,
+        allowExternalSeed,
+      },
+    )
     await driver.init?.()
   } else {
     throw new Error(
@@ -1548,8 +1624,9 @@ async function listItemsResolved(
         const st = (db.storages || []).find(
           (s: any) => s.id === resolved.storage?.id,
         )
-        if (st) {
-          st.status = e.message || String(e)
+        const errStatus = e.message || String(e)
+        if (st && st.status !== errStatus) {
+          st.status = errStatus
           await saveDb(db, requestContext?.env)
         }
       } catch (persistErr) {
@@ -1642,10 +1719,61 @@ async function resolveRawUrlPrefix(
   }
 }
 
+/**
+ * WebDAV GET/HEAD 可直跳的驱动直链（绝对 URL），取不到返回 ""。
+ *
+ * 背景：WebDAV 此前恒 302 到相对路径 /api/d/<path>，rawRouter 再 302 到
+ * 驱动 CDN——双跳转。Infuse/rclone 能跟，但网易 Filmly 的本地代理
+ * （proxy.local/?source=webdav）跟不了相对/二次跳转，播放 0 字节超时。
+ * 302_redirect 策略本意就是「重定向到真实直链」，故在此把驱动 link
+ * 直接交给 WebDAV 一次跳完。
+ *
+ * 只在全部条件满足时返回，任一不满足回退原 /api/d 路径（不放松判定）：
+ *   - 代理决策为 302_redirect（强制代理/web_proxy/proxy_types/
+ *     native_proxy/use_proxy_url 均不直跳）；
+ *   - 驱动给了绝对 http(s) raw_url 且通过 SSRF 安全检查（与 rawRouter
+ *     同一套 trustedHosts）；
+ *   - raw_url 不需要附加请求头（raw_url_headers 非空时直跳会丢认证）。
+ */
+export async function resolveDirectUrl(
+  storage: any,
+  driverName: string,
+  virtualPath: string,
+  item: FileItem,
+  env: any,
+): Promise<string> {
+  try {
+    if (!storage || item.is_dir) return ""
+    const url = typeof item.raw_url === "string" ? item.raw_url.trim() : ""
+    if (!/^https?:\/\//i.test(url)) return ""
+    const headers = (item as any).raw_url_headers
+    if (headers && Object.keys(headers).length > 0) return ""
+    const settings: Record<string, any> = await getSettings().catch(
+      () => ({}) as Record<string, any>,
+    )
+    const decision = resolveProxyDecision(
+      storage,
+      normalizeDriverName(driverName),
+      false,
+      { filename: virtualPath, proxyTypes: settings.proxy_types },
+    )
+    if (decision.mode !== "302_redirect" || decision.needsProxy) return ""
+    if (!isSafeUrl(url, getTrustedHosts(storage.addition, env))) return ""
+    return url
+  } catch {
+    return ""
+  }
+}
+
 export async function getItem(
   virtualPath: string,
   requestContext?: StorageRequestContext,
-): Promise<{ item: FileItem; provider: string; rawUrl: string }> {
+): Promise<{
+  item: FileItem
+  provider: string
+  rawUrl: string
+  directUrl: string
+}> {
   const resolved = await resolvePath(virtualPath, requestContext?.env)
   return getItemResolved(resolved, virtualPath, requestContext)
 }
@@ -1654,7 +1782,12 @@ async function getItemResolved(
   resolved: Awaited<ReturnType<typeof resolvePath>>,
   virtualPath: string,
   requestContext?: StorageRequestContext,
-): Promise<{ item: FileItem; provider: string; rawUrl: string }> {
+): Promise<{
+  item: FileItem
+  provider: string
+  rawUrl: string
+  directUrl: string
+}> {
   if (resolved.isVirtual) {
     const name = resolved.cleanPath.split("/").filter(Boolean).pop() || "root"
     return {
@@ -1668,6 +1801,7 @@ async function getItemResolved(
       },
       provider: "Virtual",
       rawUrl: "",
+      directUrl: "",
     }
   }
 
@@ -1686,6 +1820,7 @@ async function getItemResolved(
       },
       provider: resolved.storage.driver,
       rawUrl: `${await resolveRawUrlPrefix(resolved.storage, virtualPath)}${encodeDownloadPath(virtualPath)}`,
+      directUrl: "",
     }
   }
 
@@ -1713,6 +1848,13 @@ async function getItemResolved(
     // 使用，未编码的 `?`/`#` 会被截断、裸 `%` 会让服务端 decodeURIComponent 抛错
     // （见 pkg/path.encodeDownloadPath 注释）。
     rawUrl: `${await resolveRawUrlPrefix(resolved.storage, virtualPath)}${encodeDownloadPath(virtualPath)}`,
+    directUrl: await resolveDirectUrl(
+      resolved.storage,
+      driverName,
+      virtualPath,
+      item,
+      requestContext?.env,
+    ),
   }
 }
 

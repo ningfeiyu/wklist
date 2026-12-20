@@ -367,9 +367,15 @@ webdavRouter.all("/*", async (c) => {
         if (await deniedByMetaRead(c, user, actualPath, metaPassword)) {
           return metaForbidden(c)
         }
-        const { item, rawUrl } = await getItem(actualPath, ctx)
+        const { item, rawUrl, directUrl } = await getItem(actualPath, ctx)
         if (!item) return c.text("Not found", 404)
         if (item.is_dir) return c.text("Is a directory", 400)
+        // 302_redirect 策略且驱动给了可直跳的绝对直链：一次 302 到 CDN，
+        // 跳过 /api/d 中间跳。双跳转（相对路径 → /api/d → CDN）会让
+        // 网易 Filmly 本地代理（proxy.local/?source=webdav）跟丢、播放
+        // 0 字节超时。directUrl 的判定在 op.resolveDirectUrl（策略/
+        // SSRF/附加头），取不到时回退下方原路径。直链不打日志。
+        if (directUrl) return c.redirect(directUrl, 302)
         // 重定向到 rawRouter 实际下载；rawRouter 已处理所有驱动的下载协议
         // （proxy/redirect/stream + Range + SSRF 防护）。
         //
