@@ -7,6 +7,7 @@ import {
   getItem,
   getOrCreateDriver,
   scheduleStoragePersistence,
+  shouldPersistStorageErrorStatus,
 } from "./storage"
 
 test("concurrent driver initialization shares one Promise", async () => {
@@ -77,4 +78,21 @@ test("mounted storage roots return without initializing the remote driver", asyn
   assert.equal(result.item.name, "189")
   assert.equal(result.item.is_dir, true)
   assert.equal(result.item.sign, "-11")
+})
+
+test("storage error status persist is throttled per storage for 5 minutes", () => {
+  const t0 = 1_700_000_000_000
+  assert.equal(shouldPersistStorageErrorStatus("kv-probe-1", t0), true)
+  // 不同文件名的新错误在 5 分钟内不再落盘（防 KV 写烧光）
+  assert.equal(shouldPersistStorageErrorStatus("kv-probe-1", t0 + 1000), false)
+  assert.equal(
+    shouldPersistStorageErrorStatus("kv-probe-1", t0 + 5 * 60 * 1000 - 1),
+    false,
+  )
+  assert.equal(
+    shouldPersistStorageErrorStatus("kv-probe-1", t0 + 5 * 60 * 1000),
+    true,
+  )
+  // 其他存储不受影响
+  assert.equal(shouldPersistStorageErrorStatus("kv-probe-2", t0 + 1000), true)
 })

@@ -1546,6 +1546,21 @@ export async function flushPendingDriverState(
   await scheduleStoragePersistence(requestContext?.waitUntil, persistence)
 }
 
+// 存储错误状态落盘节流（见 listItemsResolved 错误路径注释）。
+const STORAGE_ERROR_STATUS_PERSIST_INTERVAL_MS = 5 * 60 * 1000
+const storageErrorStatusLastPersistAt = new Map<string, number>()
+
+export function shouldPersistStorageErrorStatus(
+  storageId: unknown,
+  nowMs: number = Date.now(),
+): boolean {
+  const key = String(storageId ?? "")
+  const last = storageErrorStatusLastPersistAt.get(key) || 0
+  if (nowMs - last < STORAGE_ERROR_STATUS_PERSIST_INTERVAL_MS) return false
+  storageErrorStatusLastPersistAt.set(key, nowMs)
+  return true
+}
+
 /**
  * fs 读操作的入口。
  *
@@ -1625,7 +1640,15 @@ async function listItemsResolved(
           (s: any) => s.id === resolved.storage?.id,
         )
         const errStatus = e.message || String(e)
-        if (st && st.status !== errStatus) {
+        // 错误状态节流：errStatus 常带文件名/路径（如 folder not found:
+        // <文件名>），每个不同文件都是一个新状态，saveDb 去重挡不住，
+        // 扫一遍幽灵文件就能烧光 KV 写 1000 次/天。同一存储 5 分钟内
+        // 只落一次错误状态（首个错误详情保留），恢复 work 不受节流。
+        if (
+          st &&
+          st.status !== errStatus &&
+          shouldPersistStorageErrorStatus(resolved.storage?.id)
+        ) {
           st.status = errStatus
           await saveDb(db, requestContext?.env)
         }

@@ -47,6 +47,13 @@ const loginFailures = new Map<
   string,
   { count: number; lockedUntil: number; attempts: number }
 >()
+// KV 写节流：失败计数每次都落 KV 时，错误密码的客户端扫一次片库
+// （几百个带 Basic 的 PROPFIND）或轮换用户名爆破就能烧光免费层
+// KV 写 1000 次/天。同一 key 在本 isolate 内 60 秒最多落一次 KV，
+// 锁定状态变化时立即落；内存计数始终准确，跨 isolate 计数最多
+// 滞后 60 秒（KV 本身也是最终一致）。
+const LOGIN_FAILURE_KV_PERSIST_INTERVAL_MS = 60_000
+const loginFailureLastPersistAt = new Map<string, number>()
 
 function clientIpOf(c: Context): string {
   return (
@@ -119,10 +126,12 @@ async function bumpLoginFailure(
   rec.count += 1
   rec.attempts += 1
 
+  let justLocked = false
   if (rec.count >= maxFailures) {
     const lockDuration = calculateLockDuration(rec.attempts)
     rec.lockedUntil = now + lockDuration
     rec.count = 0
+    justLocked = true
     console.warn(
       `[Auth] Login attempts exceeded for ${key}. Locked for ${Math.round(lockDuration / 60000)} minutes (attempt #${rec.attempts}).`,
     )
@@ -130,7 +139,12 @@ async function bumpLoginFailure(
 
   loginFailures.set(key, rec)
 
-  // 持久化到 KV
+  // 持久化到 KV（节流见 LOGIN_FAILURE_KV_PERSIST_INTERVAL_MS 注释）
+  const lastPersistAt = loginFailureLastPersistAt.get(key) || 0
+  if (!justLocked && now - lastPersistAt < LOGIN_FAILURE_KV_PERSIST_INTERVAL_MS) {
+    return
+  }
+  loginFailureLastPersistAt.set(key, now)
   try {
     const { getKvBinding } = await import("../internal/model/db")
     const kvInfo = await getKvBinding(env)
@@ -238,6 +252,8 @@ export async function clearLoginFailures(
   )
   loginFailures.delete(ipKey)
   loginFailures.delete(globalKey)
+  loginFailureLastPersistAt.delete(ipKey)
+  loginFailureLastPersistAt.delete(globalKey)
   if (presentKeys.length === 0) return
 
   // 从 KV 中删除

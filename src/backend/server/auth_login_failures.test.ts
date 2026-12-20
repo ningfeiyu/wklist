@@ -64,3 +64,16 @@ test("clearLoginFailures deletes recorded failures once, then stops", async () =
   await clearLoginFailures(c, "kv-delete-probe-b", env)
   assert.equal(kv.counts.delete, 2)
 })
+
+test("recordLoginFailure throttles KV puts within 60s per key", async () => {
+  const kv = fakeKv()
+  const env: any = { KV: kv }
+  const c = fakeContext("203.0.113.12")
+
+  await recordLoginFailure(c, "kv-put-probe", env)
+  assert.equal(kv.counts.put, 2)
+  // 错误密码客户端连续扫描：60 秒内不再落 KV 写
+  await recordLoginFailure(c, "kv-put-probe", env)
+  await recordLoginFailure(c, "kv-put-probe", env)
+  assert.equal(kv.counts.put, 2)
+})

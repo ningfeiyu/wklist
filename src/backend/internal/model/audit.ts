@@ -177,9 +177,12 @@ async function persistAuditLogToKV(log: AuditLog, env: any): Promise<void> {
     // 追加新日志
     existingLogs.push(log)
 
-    // 保留最近 10000 条（防止无限增长）
-    if (existingLogs.length > 10000) {
-      existingLogs = existingLogs.slice(-10000)
+    // 保留最近 1000 条：整包读改写模式下条数直接决定每请求
+    // JSON.parse/stringify 的 CPU 与 KV 单值大小，10000 条约 3-5MB，
+    // 远超 Workers 免费层 10ms CPU 预算。默认不落 KV（见 logAudit
+    // 的 AUDIT_KV_PERSIST 开关），开启时也要把量级压住。
+    if (existingLogs.length > 1000) {
+      existingLogs = existingLogs.slice(-1000)
     }
 
     // 写回 KV
